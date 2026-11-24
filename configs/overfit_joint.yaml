@@ -1,0 +1,22 @@
+experiment:
+  name: revision_joint
+  objective: revision
+  seed: 42
+data:
+  snapshot_dir: data/generated/overfit-32
+  train_size: 32
+  validation_size: 16
+model:
+  encoder_type: joint
+  demonstration_dim: 128
+  hidden_dim: 128
+  program_dim: 128
+  gru_layers: 1
+  scoring_head: candidate_gru
+training:
+  epochs: 200
+  batch_size: 8
+  learning_rate: 0.001
+  lambda_revision: 0.5
+  device: cuda
+output_dir: experiments/diagnostics/joint-overfit-32

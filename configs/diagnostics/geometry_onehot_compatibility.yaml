@@ -1,0 +1,30 @@
+# Geometry-only program-compatibility diagnostic.
+# Keeps the existing joint CNN and compatibility head unchanged.
+# Compares a learned DSL program encoder against explicit geometry one-hot IDs.
+experiment:
+  name: geometry-onehot-compatibility
+  seed: 42
+  dataset_seed: 31415
+
+data:
+  # Each source grid/program yields a positive and a negative example.
+  # Only the geometry half is retained; these yield 4000 / 600 / 600 examples.
+  train_grids_per_family: 2000
+  validation_grids_per_family: 300
+  test_grids_per_family: 300
+
+diagnostic:
+  representation: onehot # onehot or learned
+
+model:
+  encoder_type: joint
+  embedding_dim: 128
+  hidden_dim: 128
+
+training:
+  epochs: 25
+  batch_size: 128
+  learning_rate: 0.001
+  device: auto
+
+output_dir: experiments/diagnostics/geometry-compatibility/onehot

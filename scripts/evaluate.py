@@ -153,6 +153,11 @@ def evaluate_checkpoint(
         program_dim=options["program_dim"],
         num_gru_layers=options["gru_layers"],
         scoring_head=options.get("scoring_head", "dot_product"),
+        encoder_type=options.get("encoder_type", "shared"),
+        compatibility_type=options.get("compatibility_type", "none"),
+        relational_dim=options.get("relational_dim", 64),
+        attention_dim=options.get("attention_dim", 64),
+        attention_heads=options.get("attention_heads", 4),
     ).to(device)
 
     model.load_state_dict(checkpoint["model_state_dict"])

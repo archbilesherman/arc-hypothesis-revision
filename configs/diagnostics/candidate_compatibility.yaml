@@ -1,0 +1,24 @@
+experiment:
+  name: isolated-candidate-compatibility
+  seed: 42
+  dataset_seed: 31415
+
+data:
+  # Each source grid yields one matching and one conflicting output.
+  # Each split has equal numbers of geometry and geometry+color cases.
+  train_grids_per_family: 2000
+  validation_grids_per_family: 300
+  test_grids_per_family: 300
+
+model:
+  encoder_type: joint # joint or shared
+  embedding_dim: 128
+  hidden_dim: 128
+
+training:
+  epochs: 25
+  batch_size: 128
+  learning_rate: 0.001
+  device: auto
+
+output_dir: experiments/diagnostics/candidate-compatibility/joint

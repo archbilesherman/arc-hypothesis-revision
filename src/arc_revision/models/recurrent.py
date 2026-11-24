@@ -1,4 +1,4 @@
-"""Sequential GRU hypothesis classifier."""
+"""Sequential GRU hypothesis classifier with selectable demonstration encoder."""
 
 import math
 
@@ -9,8 +9,12 @@ from torch.nn.utils.rnn import (
     pad_packed_sequence,
 )
 
-from arc_revision.models.encoder import SharedCNNGridEncoder
+from arc_revision.models.encoder import (
+    JointCNNGridEncoder,
+    SharedCNNGridEncoder,
+)
 from arc_revision.models.program_encoder import ProgramEncoder
+from arc_revision.models.relational import RelationalEvidenceEncoder
 
 
 class CandidateBeliefHead(nn.Module):
@@ -22,14 +26,28 @@ class CandidateBeliefHead(nn.Module):
         task_dim: int,
         program_dim: int,
         belief_dim: int = 128,
+        evidence_dim: int = 0,
     ) -> None:
         super().__init__()
 
-        self.initial_state = nn.Linear(program_dim, belief_dim)
-        self.cell = nn.GRUCell(
-            demo_dim + task_dim + program_dim,
+        if type(evidence_dim) is not int or evidence_dim < 0:
+            raise ValueError(
+                "evidence_dim must be a nonnegative integer"
+            )
+
+        self.evidence_dim = evidence_dim
+
+        self.initial_state = nn.Linear(
+            program_dim,
             belief_dim,
         )
+
+        # When evidence_dim=0, this is identical to the original GRUCell.
+        self.cell = nn.GRUCell(
+            demo_dim + task_dim + program_dim + evidence_dim,
+            belief_dim,
+        )
+
         self.classifier = nn.Linear(belief_dim, 1)
 
     def forward(
@@ -39,42 +57,109 @@ class CandidateBeliefHead(nn.Module):
         program_embeddings: Tensor,
         demo_mask: Tensor,
         candidate_mask: Tensor,
+        relational_evidence: Tensor | None = None,
     ) -> Tensor:
         """Return candidate logits with shape [B, T, K]."""
+
         batch_size, num_steps, _ = demo_embeddings.shape
         num_candidates = program_embeddings.size(1)
 
-        # Each program starts with its own state and shares the GRUCell weights.
-        belief = torch.tanh(self.initial_state(program_embeddings))
+        # Validate optional candidate-specific relational evidence.
+        if self.evidence_dim:
+            expected_shape = (
+                batch_size,
+                num_steps,
+                num_candidates,
+                self.evidence_dim,
+            )
+
+            if (
+                relational_evidence is None
+                or relational_evidence.shape != expected_shape
+            ):
+                raise ValueError(
+                    "relational_evidence has incorrect shape"
+                )
+
+        elif relational_evidence is not None:
+            raise ValueError(
+                "relational_evidence requires evidence_dim > 0"
+            )
+
+        # Each candidate starts with its own program-conditioned state.
+        # All candidates share the same GRUCell parameters.
+        belief = torch.tanh(
+            self.initial_state(program_embeddings)
+        )
+
         scores = []
 
         for step in range(num_steps):
+            # Global demonstration evidence and accumulated task state.
             context = torch.cat(
-                (demo_embeddings[:, step], task_states[:, step]),
+                (
+                    demo_embeddings[:, step],
+                    task_states[:, step],
+                ),
                 dim=-1,
             )
+
             context = context.unsqueeze(1).expand(
-                -1, num_candidates, -1
+                -1,
+                num_candidates,
+                -1,
             )
+
+            # Original inputs: demonstration, task state, program.
+            ingredients = (
+                context,
+                program_embeddings,
+            )
+
+            # Optional new input: candidate-conditioned spatial evidence.
+            if relational_evidence is not None:
+                ingredients += (
+                    relational_evidence[:, step],
+                )
+
             cell_input = torch.cat(
-                (context, program_embeddings), dim=-1
+                ingredients,
+                dim=-1,
             )
 
             updated = self.cell(
-                cell_input.reshape(batch_size * num_candidates, -1),
-                belief.reshape(batch_size * num_candidates, -1),
+                cell_input.reshape(
+                    batch_size * num_candidates,
+                    -1,
+                ),
+                belief.reshape(
+                    batch_size * num_candidates,
+                    -1,
+                ),
             )
-            updated = updated.reshape(batch_size, num_candidates, -1)
 
-            # Padded demonstrations must not change candidate states.
+            updated = updated.reshape(
+                batch_size,
+                num_candidates,
+                -1,
+            )
+
+            # Padded demonstrations cannot change candidate beliefs.
             belief = torch.where(
                 demo_mask[:, step, None, None],
                 updated,
                 belief,
             )
 
-            logits = self.classifier(belief).squeeze(-1)
-            logits = logits.masked_fill(~candidate_mask, float("-inf"))
+            logits = self.classifier(
+                belief
+            ).squeeze(-1)
+
+            logits = logits.masked_fill(
+                ~candidate_mask,
+                float("-inf"),
+            )
+
             scores.append(logits)
 
         return torch.stack(scores, dim=1)
@@ -91,18 +176,69 @@ class SequentialGRUHypothesisClassifier(nn.Module):
         num_gru_layers: int = 1,
         scoring_head: str = "dot_product",
         belief_dim: int = 128,
+        encoder_type: str = "shared",
+        compatibility_type: str = "none",
+        relational_dim: int = 64,
+        attention_dim: int = 64,
+        attention_heads: int = 4,
     ) -> None:
         super().__init__()
+
         if type(num_gru_layers) is not int or num_gru_layers < 1:
-            raise ValueError("num_gru_layers must be a positive integer")
-        if scoring_head not in ("dot_product", "candidate_gru"):
+            raise ValueError(
+                "num_gru_layers must be a positive integer"
+            )
+
+        if scoring_head not in (
+            "dot_product",
+            "candidate_gru",
+        ):
             raise ValueError(
                 "scoring_head must be 'dot_product' or 'candidate_gru'"
             )
 
-        self.demonstration_encoder = SharedCNNGridEncoder(
+        if encoder_type not in ("shared", "joint"):
+            raise ValueError(
+                "encoder_type must be 'shared' or 'joint'"
+            )
+
+        if compatibility_type not in (
+            "none",
+            "relational_attention",
+        ):
+            raise ValueError(
+                "compatibility_type must be none or relational_attention"
+            )
+
+        # Relational attention currently requires spatial maps from the
+        # joint CNN and candidate-specific GRU belief updates.
+        if compatibility_type == "relational_attention":
+            if (
+                encoder_type != "joint"
+                or scoring_head != "candidate_gru"
+            ):
+                raise ValueError(
+                    "relational_attention requires encoder_type=joint "
+                    "and scoring_head=candidate_gru"
+                )
+
+        self.compatibility_type = compatibility_type
+        self.encoder_type = encoder_type
+        self.scoring_head = scoring_head
+
+        # Select the demonstration encoder without changing the
+        # original checkpoint parameter prefix.
+        encoder_class = (
+            SharedCNNGridEncoder
+            if encoder_type == "shared"
+            else JointCNNGridEncoder
+        )
+
+        self.demonstration_encoder = encoder_class(
             embedding_dim=demonstration_dim
         )
+
+        # Original task-level GRU.
         self.recurrent = nn.GRU(
             input_size=demonstration_dim,
             hidden_size=hidden_dim,
@@ -110,22 +246,50 @@ class SequentialGRUHypothesisClassifier(nn.Module):
             bidirectional=False,
             num_layers=num_gru_layers,
         )
+
+        # Original ordered DSL program encoder.
         self.program_encoder = ProgramEncoder(
             embedding_dim=program_dim
         )
 
-        self.scoring_head = scoring_head
         if scoring_head == "dot_product":
-            # Original scoring path; retains its checkpoint parameter names.
-            self.task_projection = nn.Linear(hidden_dim, program_dim)
+            # Original scoring path.
+            self.task_projection = nn.Linear(
+                hidden_dim,
+                program_dim,
+            )
             self.program_dim = program_dim
+
         else:
+            # New evidence is optional; zero preserves the legacy head.
+            evidence_dim = (
+                relational_dim
+                if compatibility_type == "relational_attention"
+                else 0
+            )
+
             self.belief_head = CandidateBeliefHead(
                 demo_dim=demonstration_dim,
                 task_dim=hidden_dim,
                 program_dim=program_dim,
                 belief_dim=belief_dim,
+                evidence_dim=evidence_dim,
             )
+
+            # Create extra parameters only when relational attention
+            # is explicitly enabled.
+            if compatibility_type == "relational_attention":
+                self.relational_evidence = RelationalEvidenceEncoder(
+                    spatial_channels=(
+                        self.demonstration_encoder.spatial_channels
+                    ),
+                    demonstration_dim=demonstration_dim,
+                    program_dim=program_dim,
+                    evidence_dim=relational_dim,
+                    attention_dim=attention_dim,
+                    num_heads=attention_heads,
+                    grid_size=self.demonstration_encoder.grid_size,
+                )
 
     def forward(
         self,
@@ -137,23 +301,37 @@ class SequentialGRUHypothesisClassifier(nn.Module):
         param_mask: Tensor,
         candidate_mask: Tensor,
     ) -> Tensor:
+        """Return candidate scores after each demonstration.
+
+        Returns:
+            logits: [B, T, K]
+        """
+
         if demonstrations.ndim != 5:
             raise ValueError(
                 "demonstrations must have shape [B, T, 2, H, W]"
             )
 
         batch, steps = demonstrations.shape[:2]
+
         if (
             demo_mask.shape != (batch, steps)
             or demo_mask.dtype != torch.bool
         ):
-            raise ValueError("demo_mask must be boolean [B, T]")
+            raise ValueError(
+                "demo_mask must be boolean [B, T]"
+            )
+
         if not demo_mask.any(dim=1).all():
             raise ValueError(
                 "Each episode needs at least one demonstration"
             )
+
         if (demo_mask[:, 1:] & ~demo_mask[:, :-1]).any():
-            raise ValueError("demo_mask must be a prefix mask")
+            raise ValueError(
+                "demo_mask must be a prefix mask"
+            )
+
         if (
             candidate_mask.ndim != 2
             or candidate_mask.shape != (batch, op_ids.shape[1])
@@ -165,26 +343,42 @@ class SequentialGRUHypothesisClassifier(nn.Module):
                 "with at least one candidate per episode"
             )
 
-        # A06: encode demonstrations, including masked padded examples.
-        demo_vectors = self.demonstration_encoder(
-            demonstrations, demo_mask
-        )
+        # Encode demonstrations.
+        #
+        # Legacy pathway: global embeddings only.
+        # Relational pathway: global embeddings + spatial feature maps.
+        if self.compatibility_type == "relational_attention":
+            (
+                demo_vectors,
+                spatial_features,
+            ) = self.demonstration_encoder.forward_with_spatial(
+                demonstrations,
+                demo_mask,
+            )
 
-        # The original task GRU processes only real demonstration steps.
+        else:
+            demo_vectors = self.demonstration_encoder(
+                demonstrations,
+                demo_mask,
+            )
+
+        # Original task GRU processes the demonstration sequence.
         packed = pack_padded_sequence(
             demo_vectors,
             demo_mask.sum(dim=1).cpu(),
             batch_first=True,
             enforce_sorted=False,
         )
+
         packed_states, _ = self.recurrent(packed)
+
         states, _ = pad_packed_sequence(
             packed_states,
             batch_first=True,
             total_length=steps,
         )
 
-        # Each episode supplies its own candidate programs.
+        # Encode every candidate program in the episode.
         program_vectors = self.program_encoder(
             op_ids,
             op_params,
@@ -194,22 +388,46 @@ class SequentialGRUHypothesisClassifier(nn.Module):
         )
 
         if self.scoring_head == "dot_product":
+            # Original dot-product scoring.
             task_vectors = self.task_projection(states)
+
             logits = torch.bmm(
                 task_vectors,
                 program_vectors.transpose(1, 2),
             ) / math.sqrt(self.program_dim)
+
             logits = logits.masked_fill(
-                ~candidate_mask[:, None, :], float("-inf")
+                ~candidate_mask[:, None, :],
+                float("-inf"),
             )
+
         else:
+            relational_evidence = None
+
+            # Produce candidate-conditioned evidence for every
+            # demonstration and candidate program.
+            if self.compatibility_type == "relational_attention":
+                relational_evidence = self.relational_evidence(
+                    spatial_features=spatial_features,
+                    demonstrations=demo_vectors,
+                    programs=program_vectors,
+                    demo_mask=demo_mask,
+                    candidate_mask=candidate_mask,
+                )
+
+            # Maintain persistent, candidate-specific belief states.
             logits = self.belief_head(
                 demo_embeddings=demo_vectors,
                 task_states=states,
                 program_embeddings=program_vectors,
                 demo_mask=demo_mask,
                 candidate_mask=candidate_mask,
+                relational_evidence=relational_evidence,
             )
 
-        # Padded time steps are not predictions. The loss must ignore them.
-        return logits.masked_fill(~demo_mask[:, :, None], 0.0)
+        # Padded time steps are not predictions.
+        # Training losses must ignore these positions.
+        return logits.masked_fill(
+            ~demo_mask[:, :, None],
+            0.0,
+        )
