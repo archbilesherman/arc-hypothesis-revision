@@ -7,6 +7,10 @@ from arc_revision.data.encoding import PARAM_CAPACITY, operation_masks
 from arc_revision.models.encoder import JointCNNGridEncoder
 from arc_revision.models.program_encoder import ProgramEncoder
 from arc_revision.models.relational import RelationalEvidenceEncoder
+from arc_revision.models.evidence import (
+    CrossGridEvidence,
+    FactorizedEvidence,
+)
 
 
 class RelationalCompatibilityClassifier(nn.Module):
@@ -67,3 +71,142 @@ class RelationalCompatibilityClassifier(nn.Module):
             spatial, demo, programs, candidate_mask=candidates
         )
         return self.compatibility_classifier(evidence[:, 0, 0]).squeeze(-1)
+
+class CrossGridCompatibilityClassifier(nn.Module):
+    """Predict compatibility for one demonstration and program.
+
+    Reuses the same evidence mechanism as the sequential model,
+    without introducing recurrent belief updates.
+    """
+
+    def __init__(
+        self,
+        embedding_dim: int = 128,
+        hidden_dim: int = 128,
+        relational_dim: int = 64,
+        attention_dim: int = 64,
+        attention_heads: int = 4,
+        encoder_type: str = "joint",
+    ) -> None:
+        super().__init__()
+
+        self.program_encoder = ProgramEncoder(
+            embedding_dim=embedding_dim,
+        )
+
+        self.evidence_encoder = CrossGridEvidence(
+            program_dim=embedding_dim,
+            evidence_dim=relational_dim,
+            attention_dim=attention_dim,
+            num_heads=attention_heads,
+        )
+
+        self.classifier = nn.Linear(
+            relational_dim,
+            1,
+        )
+
+    def forward(
+        self,
+        pairs: Tensor,
+        op_ids: Tensor,
+        op_params: Tensor,
+    ) -> Tensor:
+        b = pairs.shape[0]
+
+        op_ids = op_ids[:, None, :]
+        op_params = op_params[:, None, :, :]
+
+        op_mask, param_mask = operation_masks(
+            op_ids
+        )
+
+        candidate_mask = torch.ones(
+            b, 1,
+            dtype=torch.bool,
+            device=pairs.device,
+        )
+
+        demo_mask = torch.ones(
+            b, 1,
+            dtype=torch.bool,
+            device=pairs.device,
+        )
+
+        programs = self.program_encoder(
+            op_ids,
+            op_params,
+            op_mask,
+            param_mask,
+            candidate_mask,
+        )
+
+        evidence = self.evidence_encoder(
+            demonstrations=pairs[:, None],
+            programs=programs,
+            op_ids=op_ids,
+            op_params=op_params,
+            demo_mask=demo_mask,
+            candidate_mask=candidate_mask,
+        )
+
+        return self.classifier(
+            evidence[:, 0, 0]
+        ).squeeze(-1)
+
+class FactorizedCompatibilityClassifier(nn.Module):
+    """Evaluate factorized compatibility without task recurrence."""
+
+    def __init__(
+        self,
+        embedding_dim: int = 128,
+        hidden_dim: int = 128,
+        relational_dim: int = 64,
+        attention_dim: int = 64,
+        attention_heads: int = 4,
+        encoder_type: str = "joint",
+    ) -> None:
+        super().__init__()
+
+        self.evidence_encoder = FactorizedEvidence(
+            program_dim=embedding_dim,
+            evidence_dim=relational_dim,
+        )
+
+        self.classifier = nn.Linear(
+            relational_dim,
+            1,
+        )
+
+    def forward(
+        self,
+        pairs: Tensor,
+        op_ids: Tensor,
+        op_params: Tensor,
+    ) -> Tensor:
+        b = pairs.shape[0]
+
+        candidate_mask = torch.ones(
+            b, 1,
+            dtype=torch.bool,
+            device=pairs.device,
+        )
+
+        demo_mask = torch.ones(
+            b, 1,
+            dtype=torch.bool,
+            device=pairs.device,
+        )
+
+        evidence = self.evidence_encoder(
+            demonstrations=pairs[:, None],
+            programs=None,
+            op_ids=op_ids[:, None],
+            op_params=op_params[:, None],
+            demo_mask=demo_mask,
+            candidate_mask=candidate_mask,
+        )
+
+        return self.classifier(
+            evidence[:, 0, 0]
+        ).squeeze(-1)

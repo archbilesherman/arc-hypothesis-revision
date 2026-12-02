@@ -16,13 +16,40 @@ from pathlib import Path
 import torch
 import yaml
 
-from arc_revision.models.compatibility import RelationalCompatibilityClassifier
+from arc_revision.models.compatibility import (
+    CrossGridCompatibilityClassifier,
+    FactorizedCompatibilityClassifier,
+    RelationalCompatibilityClassifier,
+)
 
 try:
     from scripts.diagnostics import candidate_compatibility as base
 except ModuleNotFoundError:
     import candidate_compatibility as base
 
+
+def build_model(config: dict) -> torch.nn.Module:
+    settings = dict(config["model"])
+
+    compatibility_type = settings.pop(
+        "compatibility_type",
+        "relational_attention",
+    )
+
+    classifiers = {
+        "relational_attention": RelationalCompatibilityClassifier,
+        "cross_grid": CrossGridCompatibilityClassifier,
+        "factorized": FactorizedCompatibilityClassifier,
+    }
+
+    if compatibility_type not in classifiers:
+        raise ValueError(
+            f"Unsupported compatibility type: {compatibility_type}"
+        )
+
+    return classifiers[compatibility_type](
+        **settings
+    )
 
 def validate(config: dict) -> None:
     base.validate_config(config)
@@ -46,7 +73,7 @@ def train(config: dict) -> Path:
     settings = config["training"]
     loader_train = base.make_loader(datasets["train"], settings["batch_size"], True, config["experiment"]["seed"])
     loader_val = base.make_loader(datasets["validation"], settings["batch_size"], False, config["experiment"]["seed"])
-    model = RelationalCompatibilityClassifier(**config["model"]).to(device)
+    model = build_model(config).to(device)
     optimizer = torch.optim.Adam(model.parameters(), lr=settings["learning_rate"])
     output = Path(config["output_dir"])
     output.mkdir(parents=True, exist_ok=False)
@@ -100,13 +127,16 @@ def evaluate(checkpoint_path: Path, device: str, output_path: Path | None = None
     if hashes != checkpoint["dataset_sha256"]:
         raise ValueError("Dataset fingerprint differs from checkpoint")
     target_device = base.select_device(device)
-    model = RelationalCompatibilityClassifier(**config["model"]).to(target_device)
+    model = build_model(config).to(target_device)
     model.load_state_dict(checkpoint["model_state_dict"], strict=True)
     report = {
         "checkpoint": str(checkpoint_path),
         "checkpoint_epoch": checkpoint["epoch"],
         "encoder_type": "joint",
-        "compatibility_type": "relational_attention",
+        "compatibility_type": config["model"].get(
+            "compatibility_type",
+            "relational_attention",
+        ),
         "dataset_version": base.DATASET_VERSION,
         "chance_accuracy": 0.5,
         "split_sha256": hashes,

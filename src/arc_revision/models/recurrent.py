@@ -15,6 +15,11 @@ from arc_revision.models.encoder import (
 )
 from arc_revision.models.program_encoder import ProgramEncoder
 from arc_revision.models.relational import RelationalEvidenceEncoder
+from arc_revision.models.evidence import (
+    CrossGridEvidence,
+    FactorizedEvidence,
+    SymbolicEvidence,
+)
 
 
 class CandidateBeliefHead(nn.Module):
@@ -166,7 +171,7 @@ class CandidateBeliefHead(nn.Module):
 
 
 class SequentialGRUHypothesisClassifier(nn.Module):
-    """Score candidate programs after each ARC demonstration."""
+    """Sequential GRU hypothesis classifier with selectable evidence mechanisms."""
 
     def __init__(
         self,
@@ -205,9 +210,20 @@ class SequentialGRUHypothesisClassifier(nn.Module):
         if compatibility_type not in (
             "none",
             "relational_attention",
+            "symbolic",
+            "cross_grid",
+            "factorized",
         ):
             raise ValueError(
-                "compatibility_type must be none or relational_attention"
+                "Invalid compatibility_type"
+            )
+
+        if (
+            compatibility_type != "none"
+            and scoring_head != "candidate_gru"
+        ):
+            raise ValueError(
+                "Candidate-specific evidence requires candidate_gru"
             )
 
         # Relational attention currently requires spatial maps from the
@@ -264,7 +280,7 @@ class SequentialGRUHypothesisClassifier(nn.Module):
             # New evidence is optional; zero preserves the legacy head.
             evidence_dim = (
                 relational_dim
-                if compatibility_type == "relational_attention"
+                if compatibility_type != "none"
                 else 0
             )
 
@@ -288,6 +304,24 @@ class SequentialGRUHypothesisClassifier(nn.Module):
                     evidence_dim=relational_dim,
                     attention_dim=attention_dim,
                     num_heads=attention_heads,
+                    grid_size=self.demonstration_encoder.grid_size,
+                )
+            elif compatibility_type == "symbolic":
+                self.alternative_evidence = SymbolicEvidence(
+                    evidence_dim=relational_dim,
+                )
+            elif compatibility_type == "cross_grid":
+                self.alternative_evidence = CrossGridEvidence(
+                    program_dim=program_dim,
+                    evidence_dim=relational_dim,
+                    attention_dim=attention_dim,
+                    num_heads=attention_heads,
+                    grid_size=self.demonstration_encoder.grid_size,
+                )
+            elif compatibility_type == "factorized":
+                self.alternative_evidence = FactorizedEvidence(
+                    program_dim=program_dim,
+                    evidence_dim=relational_dim,
                     grid_size=self.demonstration_encoder.grid_size,
                 )
 
@@ -411,6 +445,19 @@ class SequentialGRUHypothesisClassifier(nn.Module):
                     spatial_features=spatial_features,
                     demonstrations=demo_vectors,
                     programs=program_vectors,
+                    demo_mask=demo_mask,
+                    candidate_mask=candidate_mask,
+                )
+            elif self.compatibility_type in (
+                "symbolic",
+                "cross_grid",
+                "factorized",
+            ):
+                relational_evidence = self.alternative_evidence(
+                    demonstrations=demonstrations,
+                    programs=program_vectors,
+                    op_ids=op_ids,
+                    op_params=op_params,
                     demo_mask=demo_mask,
                     candidate_mask=candidate_mask,
                 )

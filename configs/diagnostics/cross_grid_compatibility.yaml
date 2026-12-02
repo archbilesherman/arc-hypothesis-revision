@@ -1,0 +1,26 @@
+experiment:
+  name: cross-grid-compatibility
+  seed: 42
+  dataset_seed: 31415
+
+data:
+  train_grids_per_family: 2000
+  validation_grids_per_family: 300
+  test_grids_per_family: 300
+
+model:
+  encoder_type: joint
+  compatibility_type: cross_grid
+  embedding_dim: 128
+  hidden_dim: 128
+  relational_dim: 64
+  attention_dim: 64
+  attention_heads: 4
+
+training:
+  epochs: 25
+  batch_size: 32
+  learning_rate: 0.001
+  device: cuda
+
+output_dir: experiments/diagnostics/cross-grid-compatibility

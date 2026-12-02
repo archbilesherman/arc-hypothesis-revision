@@ -64,11 +64,50 @@ def validate_config(config: dict) -> None:
         raise ValueError("model.encoder_type must be 'shared' or 'joint'")
     compatibility_type = model.get("compatibility_type", "none")
 
-    if compatibility_type not in ("none", "relational_attention"):
+    if compatibility_type not in (
+        "none",
+        "relational_attention",
+        "symbolic",
+        "cross_grid",
+        "factorized",
+    ):
         raise ValueError(
-            "model.compatibility_type must be 'none' or 'relational_attention'"
+            "Invalid model.compatibility_type"
         )
 
+    if (
+        compatibility_type != "none"
+        and model.get("scoring_head", "dot_product") != "candidate_gru"
+    ):
+        raise ValueError(
+            "Candidate-specific evidence requires candidate_gru"
+        )
+
+    if compatibility_type != "none":
+        evidence_dim = model.get("relational_dim", 64)
+
+        if type(evidence_dim) is not int or evidence_dim <= 0:
+            raise ValueError(
+                "model.relational_dim must be a positive integer"
+            )
+        
+    if compatibility_type == "cross_grid":
+        attention_dim = model.get("attention_dim", 64)
+        attention_heads = model.get("attention_heads", 4)
+
+        for name, value in (
+            ("attention_dim", attention_dim),
+            ("attention_heads", attention_heads),
+        ):
+            if type(value) is not int or value <= 0:
+                raise ValueError(
+                    f"model.{name} must be a positive integer"
+                )
+
+        if attention_dim % attention_heads != 0:
+            raise ValueError(
+                "attention_dim must be divisible by attention_heads"
+            )
     if compatibility_type == "relational_attention":
         if model.get("encoder_type", "shared") != "joint":
             raise ValueError(
