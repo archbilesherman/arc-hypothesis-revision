@@ -64,6 +64,44 @@ def validate_config(config: dict) -> None:
         raise ValueError("model.encoder_type must be 'shared' or 'joint'")
     compatibility_type = model.get("compatibility_type", "none")
 
+    evidence_mode = model.get("evidence_mode", "full")
+
+    if evidence_mode not in (
+        "full",
+        "geometry_only",
+        "color_only",
+    ):
+        raise ValueError("Invalid model.evidence_mode")
+
+    if (
+        evidence_mode != "full"
+        and compatibility_type != "factorized"
+    ):
+        raise ValueError(
+            "Evidence ablations require factorized compatibility"
+        )
+
+    belief_mode = model.get(
+        "belief_mode",
+        "persistent",
+    )
+
+    if belief_mode not in (
+        "persistent",
+        "stateless",
+        "additive",
+    ):
+        raise ValueError("Invalid model.belief_mode")
+
+    if (
+        belief_mode != "persistent"
+        and model.get("scoring_head", "dot_product")
+        != "candidate_gru"
+    ):
+        raise ValueError(
+            "Alternative belief modes require candidate_gru"
+        )
+
     if compatibility_type not in (
         "none",
         "relational_attention",
@@ -277,6 +315,8 @@ def run_experiment(config: dict) -> Path:
         scoring_head=options.get("scoring_head", "dot_product"),
         encoder_type=options.get("encoder_type", "shared"),
         compatibility_type=options.get("compatibility_type", "none"),
+        evidence_mode=options.get("evidence_mode", "full"),
+        belief_mode=options.get("belief_mode", "persistent"),
         relational_dim=options.get("relational_dim", 64),
         attention_dim=options.get("attention_dim", 64),
         attention_heads=options.get("attention_heads", 4),

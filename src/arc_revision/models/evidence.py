@@ -662,9 +662,18 @@ class FactorizedEvidence(nn.Module):
         program_dim: int = 128,
         evidence_dim: int = 64,
         grid_size: int = 5,
+        evidence_mode: str = "full",
     ) -> None:
         super().__init__()
+        
+        if evidence_mode not in (
+            "full",
+            "geometry_only",
+            "color_only",
+        ):
+            raise ValueError("Invalid factorized evidence_mode")
 
+        self.evidence_mode = evidence_mode
         if min(program_dim, evidence_dim, grid_size) <= 0:
             raise ValueError("Dimensions must be positive")
 
@@ -1056,6 +1065,18 @@ class FactorizedEvidence(nn.Module):
         color_evidence = self.color_encoder(
             color_features
         )
+
+        # Controlled representation ablations.
+        # Preserve the fusion dimensions and architecture.
+        if self.evidence_mode == "geometry_only":
+            color_evidence = torch.zeros_like(
+                color_evidence
+            )
+
+        elif self.evidence_mode == "color_only":
+            geometry_evidence = torch.zeros_like(
+                geometry_evidence
+            )
 
         combined = torch.cat(
             (

@@ -117,3 +117,200 @@ def valid_space_mass(
     ).sum(dim=-1)
 
     return mass.masked_fill(~demo_mask, 0.0)
+
+def belief_metrics(
+    logits: Tensor,
+    soft_targets: Tensor,
+    valid_masks: Tensor,
+    demo_mask: Tensor,
+    candidate_mask: Tensor,
+) -> dict[str, tuple[Tensor, Tensor]]:
+    """Calculate belief metrics and their eligibility masks.
+
+    Each returned metric contains:
+        values: [B, T]
+        eligible: [B, T] boolean
+
+    Conditional metrics are evaluated only when the
+    corresponding event is possible.
+    """
+    real_candidates = candidate_mask[:, None, :]
+
+    scores = logits.float().masked_fill(
+        ~real_candidates,
+        float("-inf"),
+    )
+
+    log_probs = torch.log_softmax(
+        scores,
+        dim=-1,
+    )
+
+    probs = log_probs.exp()
+
+    # Avoid zero multiplied by negative infinity.
+    safe_log_probs = log_probs.masked_fill(
+        ~real_candidates,
+        0.0,
+    )
+
+    targets = soft_targets.float()
+    valid = valid_masks & real_candidates
+    valid_counts = valid.sum(dim=-1)
+
+    valid_mass = (
+        probs * valid.float()
+    ).sum(dim=-1)
+
+    target_log_probs = targets.clamp_min(
+        1e-12
+    ).log()
+
+    kl = (
+        targets * (
+            target_log_probs - safe_log_probs
+        )
+    ).sum(dim=-1).clamp_min(0.0)
+
+    entropy = -(
+        probs * safe_log_probs
+    ).sum(dim=-1)
+
+    target_entropy = -(
+        targets * target_log_probs
+    ).sum(dim=-1)
+
+    entropy_error = (
+        entropy - target_entropy
+    ).abs()
+
+    confidence, preferred = probs.max(dim=-1)
+
+    preferred_valid = valid.gather(
+        -1,
+        preferred.unsqueeze(-1),
+    ).squeeze(-1)
+
+    ambiguous = (
+        demo_mask & (valid_counts > 1)
+    )
+
+    premature = confidence > 0.90
+
+    recovery = torch.zeros_like(
+        demo_mask
+    )
+
+    recovery_eligible = torch.zeros_like(
+        demo_mask
+    )
+
+    resurgence = torch.zeros_like(
+        demo_mask
+    )
+
+    resurgence_eligible = torch.zeros_like(
+        demo_mask
+    )
+
+    invalid_mass_change = torch.zeros_like(
+        valid_mass
+    )
+
+    if logits.shape[1] > 1:
+        transitions = (
+            demo_mask[:, :-1]
+            & demo_mask[:, 1:]
+        )
+
+        previous_preferred = preferred[:, :-1]
+
+        # Was the previously preferred hypothesis valid,
+        # and has the new demonstration invalidated it?
+        previous_now_valid = valid[:, 1:].gather(
+            -1,
+            previous_preferred.unsqueeze(-1),
+        ).squeeze(-1)
+
+        disconfirmed = (
+            transitions
+            & preferred_valid[:, :-1]
+            & ~previous_now_valid
+        )
+
+        recovery_eligible[:, 1:] = disconfirmed
+
+        # Did the model select a surviving hypothesis
+        # after the previous preference was disconfirmed?
+        recovery[:, 1:] = preferred_valid[:, 1:]
+
+        # Previously invalid hypotheses should not regain
+        # probability under deterministic evidence.
+        previously_invalid = (
+            ~valid[:, :-1]
+            & real_candidates
+        )
+
+        old_mass = (
+            probs[:, :-1]
+            * previously_invalid.float()
+        ).sum(dim=-1)
+
+        new_mass = (
+            probs[:, 1:]
+            * previously_invalid.float()
+        ).sum(dim=-1)
+
+        change = new_mass - old_mass
+
+        resurgence_eligible[:, 1:] = (
+            transitions
+            & previously_invalid.any(dim=-1)
+        )
+
+        resurgence[:, 1:] = change > 0.01
+
+        invalid_mass_change[:, 1:] = change
+
+    return {
+        "valid_space_mass": (
+            valid_mass,
+            demo_mask,
+        ),
+        "kl_divergence": (
+            kl,
+            demo_mask,
+        ),
+        "belief_entropy": (
+            entropy,
+            demo_mask,
+        ),
+        "target_entropy": (
+            target_entropy,
+            demo_mask,
+        ),
+        "entropy_absolute_error": (
+            entropy_error,
+            demo_mask,
+        ),
+        "preferred_hypothesis_valid": (
+            preferred_valid.float(),
+            demo_mask,
+        ),
+        "premature_commitment_rate": (
+            premature.float(),
+            ambiguous,
+        ),
+        "disconfirmation_recovery_rate": (
+            recovery.float(),
+            recovery_eligible,
+        ),
+        "invalid_resurgence_rate": (
+            resurgence.float(),
+            resurgence_eligible,
+        ),
+        "previously_invalid_mass_change": (
+            invalid_mass_change,
+            resurgence_eligible,
+        ),
+    }

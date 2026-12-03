@@ -32,6 +32,7 @@ class CandidateBeliefHead(nn.Module):
         program_dim: int,
         belief_dim: int = 128,
         evidence_dim: int = 0,
+        belief_mode: str = "persistent",
     ) -> None:
         super().__init__()
 
@@ -41,6 +42,18 @@ class CandidateBeliefHead(nn.Module):
             )
 
         self.evidence_dim = evidence_dim
+
+        # Inference-time memory ablation.
+        self.reset_each_step = False
+
+        if belief_mode not in (
+            "persistent",
+            "stateless",
+            "additive",
+        ):
+            raise ValueError("Invalid belief_mode")
+
+        self.belief_mode = belief_mode
 
         self.initial_state = nn.Linear(
             program_dim,
@@ -93,9 +106,11 @@ class CandidateBeliefHead(nn.Module):
 
         # Each candidate starts with its own program-conditioned state.
         # All candidates share the same GRUCell parameters.
-        belief = torch.tanh(
+        initial_belief = torch.tanh(
             self.initial_state(program_embeddings)
         )
+
+        belief = initial_belief
 
         scores = []
 
@@ -131,13 +146,24 @@ class CandidateBeliefHead(nn.Module):
                 ingredients,
                 dim=-1,
             )
+            # Stateless and additive mechanisms score each
+            # demonstration independently of previous beliefs.
+            reset_belief = (
+                self.reset_each_step
+                or self.belief_mode != "persistent"
+            )
 
+            previous_belief = (
+                initial_belief
+                if reset_belief
+                else belief
+            )
             updated = self.cell(
                 cell_input.reshape(
                     batch_size * num_candidates,
                     -1,
                 ),
-                belief.reshape(
+                previous_belief.reshape(
                     batch_size * num_candidates,
                     -1,
                 ),
@@ -167,7 +193,34 @@ class CandidateBeliefHead(nn.Module):
 
             scores.append(logits)
 
-        return torch.stack(scores, dim=1)
+        scores = torch.stack(scores, dim=1)
+
+        if self.belief_mode == "additive":
+            # Remove padded scores before accumulation.
+            # Otherwise, negative infinity could propagate
+            # through cumulative sums.
+            active = (
+                demo_mask[:, :, None]
+                & candidate_mask[:, None, :]
+            )
+
+            local_scores = scores.masked_fill(
+                ~active,
+                0.0,
+            )
+
+            # Accumulate independent compatibility scores.
+            scores = torch.cumsum(
+                local_scores,
+                dim=1,
+            )
+
+            scores = scores.masked_fill(
+                ~candidate_mask[:, None, :],
+                float("-inf"),
+            )
+
+        return scores
 
 
 class SequentialGRUHypothesisClassifier(nn.Module):
@@ -186,6 +239,8 @@ class SequentialGRUHypothesisClassifier(nn.Module):
         relational_dim: int = 64,
         attention_dim: int = 64,
         attention_heads: int = 4,
+        evidence_mode: str = "full",
+        belief_mode: str = "persistent",
     ) -> None:
         super().__init__()
 
@@ -226,8 +281,7 @@ class SequentialGRUHypothesisClassifier(nn.Module):
                 "Candidate-specific evidence requires candidate_gru"
             )
 
-        # Relational attention currently requires spatial maps from the
-        # joint CNN and candidate-specific GRU belief updates.
+        # Relational attention currently requires spatial maps from the joint CNN and candidate-specific GRU belief updates.
         if compatibility_type == "relational_attention":
             if (
                 encoder_type != "joint"
@@ -242,8 +296,43 @@ class SequentialGRUHypothesisClassifier(nn.Module):
         self.encoder_type = encoder_type
         self.scoring_head = scoring_head
 
-        # Select the demonstration encoder without changing the
-        # original checkpoint parameter prefix.
+        # Inference-time task memory ablation
+        self.reset_task_state = False
+
+        if evidence_mode not in (
+            "full",
+            "geometry_only",
+            "color_only",
+        ):
+            raise ValueError("Invalid evidence_mode")
+
+        if (
+            evidence_mode != "full"
+            and compatibility_type != "factorized"
+        ):
+            raise ValueError(
+                "Evidence ablations require factorized compatibility"
+            )
+
+        self.evidence_mode = evidence_mode
+        if belief_mode not in (
+            "persistent",
+            "stateless",
+            "additive",
+        ):
+            raise ValueError("Invalid belief_mode")
+
+        if (
+            belief_mode != "persistent"
+            and scoring_head != "candidate_gru"
+        ):
+            raise ValueError(
+                "Alternative belief modes require candidate_gru"
+            )
+
+        self.belief_mode = belief_mode
+                
+        # Select the demonstration encoder without changing the original checkpoint parameter prefix
         encoder_class = (
             SharedCNNGridEncoder
             if encoder_type == "shared"
@@ -263,13 +352,13 @@ class SequentialGRUHypothesisClassifier(nn.Module):
             num_layers=num_gru_layers,
         )
 
-        # Original ordered DSL program encoder.
+        # Original ordered DSL program encoder
         self.program_encoder = ProgramEncoder(
             embedding_dim=program_dim
         )
 
         if scoring_head == "dot_product":
-            # Original scoring path.
+            # Original scoring path
             self.task_projection = nn.Linear(
                 hidden_dim,
                 program_dim,
@@ -277,7 +366,7 @@ class SequentialGRUHypothesisClassifier(nn.Module):
             self.program_dim = program_dim
 
         else:
-            # New evidence is optional; zero preserves the legacy head.
+            # New evidence is optional; zero preserves the legacy head
             evidence_dim = (
                 relational_dim
                 if compatibility_type != "none"
@@ -290,6 +379,7 @@ class SequentialGRUHypothesisClassifier(nn.Module):
                 program_dim=program_dim,
                 belief_dim=belief_dim,
                 evidence_dim=evidence_dim,
+                belief_mode=belief_mode,
             )
 
             # Create extra parameters only when relational attention
@@ -323,6 +413,7 @@ class SequentialGRUHypothesisClassifier(nn.Module):
                     program_dim=program_dim,
                     evidence_dim=relational_dim,
                     grid_size=self.demonstration_encoder.grid_size,
+                    evidence_mode=evidence_mode,
                 )
 
     def forward(
@@ -396,21 +487,43 @@ class SequentialGRUHypothesisClassifier(nn.Module):
                 demo_mask,
             )
 
-        # Original task GRU processes the demonstration sequence.
-        packed = pack_padded_sequence(
-            demo_vectors,
-            demo_mask.sum(dim=1).cpu(),
-            batch_first=True,
-            enforce_sorted=False,
-        )
+        # Process demonstrations with or without persistent task memory.
+        if (self.reset_task_state or self.belief_mode != "persistent"):
+            # Treat each demonstration as an independent sequence of length one, using the same learned GRU parameters.
+            independent = demo_vectors.reshape(
+                batch * steps,
+                1,
+                -1,
+            )
 
-        packed_states, _ = self.recurrent(packed)
+            states, _ = self.recurrent(independent)
 
-        states, _ = pad_packed_sequence(
-            packed_states,
-            batch_first=True,
-            total_length=steps,
-        )
+            states = states.reshape(
+                batch,
+                steps,
+                -1,
+            )
+
+            states = states.masked_fill(
+                ~demo_mask.unsqueeze(-1),
+                0.0,
+            )
+
+        else:
+            packed = pack_padded_sequence(
+                demo_vectors,
+                demo_mask.sum(dim=1).cpu(),
+                batch_first=True,
+                enforce_sorted=False,
+            )
+
+            packed_states, _ = self.recurrent(packed)
+
+            states, _ = pad_packed_sequence(
+                packed_states,
+                batch_first=True,
+                total_length=steps,
+            )
 
         # Encode every candidate program in the episode.
         program_vectors = self.program_encoder(

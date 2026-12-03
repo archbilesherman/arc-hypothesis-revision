@@ -442,3 +442,158 @@ def test_model_integration(device):
         .color_encoder[0].weight.grad
         is not None
     )
+
+@pytest.mark.parametrize(
+    "mode",
+    ["geometry_only", "color_only"],
+)
+    
+def test_evidence_ablation(mode):
+    model = FactorizedEvidence(
+        evidence_mode=mode,
+    )
+
+    demos, encoded, dm, cm = make_inputs()
+
+    captured = []
+
+    def capture_fusion_input(module, inputs):
+        captured.append(
+            inputs[0].detach().clone()
+        )
+
+    handle = model.fusion.register_forward_pre_hook(
+        capture_fusion_input
+    )
+
+    try:
+        evidence = forward_evidence(
+            model, demos, encoded, dm, cm
+        )
+    finally:
+        handle.remove()
+
+    geometry, color, interaction = captured[0].chunk(
+        3,
+        dim=-1,
+    )
+
+    if mode == "geometry_only":
+        assert geometry.abs().sum() > 0
+        assert not color.any()
+
+    else:
+        assert color.abs().sum() > 0
+        assert not geometry.any()
+
+    assert not interaction.any()
+    assert torch.isfinite(evidence).all()
+
+
+@pytest.mark.parametrize(
+    "mode",
+    ["geometry_only", "color_only"],
+)
+def test_ablation_gradients(mode):
+    model = FactorizedEvidence(
+        evidence_mode=mode,
+    )
+
+    demos, encoded, dm, cm = make_inputs()
+
+    evidence = forward_evidence(
+        model, demos, encoded, dm, cm
+    )
+
+    evidence.square().mean().backward()
+
+    if mode == "geometry_only":
+        active = model.geometry_encoder
+
+        inactive = (
+            model.color_encoder,
+            model.color_program_encoder,
+        )
+
+    else:
+        active = model.color_encoder
+
+        inactive = (
+            model.geometry_encoder,
+        )
+
+    assert any(
+        p.grad is not None
+        and p.grad.abs().sum() > 0
+        for p in active.parameters()
+    )
+
+    for module in inactive:
+        assert all(
+            p.grad is None
+            or not p.grad.any()
+            for p in module.parameters()
+        )
+
+
+def test_default_evidence_mode():
+    model = FactorizedEvidence()
+
+    assert model.evidence_mode == "full"
+
+
+def test_invalid_evidence_mode():
+    with pytest.raises(
+        ValueError,
+        match="evidence_mode",
+    ):
+        FactorizedEvidence(
+            evidence_mode="invalid"
+        )
+
+
+@pytest.mark.parametrize(
+    "mode",
+    ["geometry_only", "color_only"],
+)
+def test_ablation_model_integration(mode):
+    model = SequentialGRUHypothesisClassifier(
+        encoder_type="joint",
+        scoring_head="candidate_gru",
+        compatibility_type="factorized",
+        evidence_mode=mode,
+    )
+
+    demos, encoded, dm, cm = make_inputs()
+
+    logits = model(
+        demos,
+        dm,
+        encoded.op_ids[None],
+        encoded.op_params[None],
+        encoded.op_mask[None],
+        encoded.param_mask[None],
+        cm,
+    )
+
+    assert model.alternative_evidence.evidence_mode == mode
+
+    assert logits.shape == (
+        1, 2, len(HYPOTHESES)
+    )
+
+    assert torch.isfinite(logits).all()
+
+    logits.square().mean().backward()
+
+
+def test_ablation_requires_factorized():
+    with pytest.raises(
+        ValueError,
+        match="factorized",
+    ):
+        SequentialGRUHypothesisClassifier(
+            scoring_head="candidate_gru",
+            compatibility_type="none",
+            evidence_mode="geometry_only",
+        )

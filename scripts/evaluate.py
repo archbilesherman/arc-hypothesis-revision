@@ -155,6 +155,8 @@ def evaluate_checkpoint(
         scoring_head=options.get("scoring_head", "dot_product"),
         encoder_type=options.get("encoder_type", "shared"),
         compatibility_type=options.get("compatibility_type", "none"),
+        evidence_mode=options.get("evidence_mode", "full"),
+        belief_mode=options.get("belief_mode", "persistent"),
         relational_dim=options.get("relational_dim", 64),
         attention_dim=options.get("attention_dim", 64),
         attention_heads=options.get("attention_heads", 4),
