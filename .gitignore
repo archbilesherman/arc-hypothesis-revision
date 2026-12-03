@@ -225,3 +225,7 @@ checkpoints/
 
 # Local experiment artifacts
 /experiments/
+
+# Local experiment orchestration
+/scripts/run_experiments.ps1
+/scripts/run_final_experiments.ps1

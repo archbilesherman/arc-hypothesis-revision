@@ -1,0 +1,23 @@
+experiment:
+  name: isolated-transform-classifier
+  seed: 42
+  dataset_seed: 31415
+
+data:
+  # Each base grid creates five labeled input-output pairs.
+  # Train/validation/test use disjoint base input grids.
+  train_grids: 2000
+  validation_grids: 300
+  test_grids: 300
+
+model:
+  encoder_type: joint # joint or shared
+  embedding_dim: 128
+
+training:
+  epochs: 25
+  batch_size: 128
+  learning_rate: 0.001
+  device: auto
+
+output_dir: experiments/diagnostics/transform-classifier/joint

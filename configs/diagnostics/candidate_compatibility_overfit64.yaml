@@ -1,0 +1,24 @@
+# Deliberate memorization diagnostic (NOT a generalization experiment).
+# 16 source grids per family x 2 families x 2 outputs per grid = 64 train examples.
+experiment:
+  name: candidate-compatibility-overfit64
+  seed: 42
+  dataset_seed: 31415
+
+data:
+  train_grids_per_family: 16
+  validation_grids_per_family: 32
+  test_grids_per_family: 32
+
+model:
+  encoder_type: joint
+  embedding_dim: 128
+  hidden_dim: 128
+
+training:
+  epochs: 200
+  batch_size: 8
+  learning_rate: 0.001
+  device: cuda
+
+output_dir: experiments/diagnostics/candidate-compatibility/overfit-64-joint

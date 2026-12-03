@@ -59,6 +59,120 @@ def validate_config(config: dict) -> None:
         value = model.get(name)
         if type(value) is not int or value <= 0:
             raise ValueError(f"model.{name} must be a positive integer")
+    # Older experiment YAMLs did not contain encoder_type; keep their behavior.
+    if model.get("encoder_type", "shared") not in ("shared", "joint"):
+        raise ValueError("model.encoder_type must be 'shared' or 'joint'")
+    compatibility_type = model.get("compatibility_type", "none")
+
+    evidence_mode = model.get("evidence_mode", "full")
+
+    if evidence_mode not in (
+        "full",
+        "geometry_only",
+        "color_only",
+    ):
+        raise ValueError("Invalid model.evidence_mode")
+
+    if (
+        evidence_mode != "full"
+        and compatibility_type != "factorized"
+    ):
+        raise ValueError(
+            "Evidence ablations require factorized compatibility"
+        )
+
+    belief_mode = model.get(
+        "belief_mode",
+        "persistent",
+    )
+
+    if belief_mode not in (
+        "persistent",
+        "stateless",
+        "additive",
+    ):
+        raise ValueError("Invalid model.belief_mode")
+
+    if (
+        belief_mode != "persistent"
+        and model.get("scoring_head", "dot_product")
+        != "candidate_gru"
+    ):
+        raise ValueError(
+            "Alternative belief modes require candidate_gru"
+        )
+
+    if compatibility_type not in (
+        "none",
+        "relational_attention",
+        "symbolic",
+        "cross_grid",
+        "factorized",
+    ):
+        raise ValueError(
+            "Invalid model.compatibility_type"
+        )
+
+    if (
+        compatibility_type != "none"
+        and model.get("scoring_head", "dot_product") != "candidate_gru"
+    ):
+        raise ValueError(
+            "Candidate-specific evidence requires candidate_gru"
+        )
+
+    if compatibility_type != "none":
+        evidence_dim = model.get("relational_dim", 64)
+
+        if type(evidence_dim) is not int or evidence_dim <= 0:
+            raise ValueError(
+                "model.relational_dim must be a positive integer"
+            )
+        
+    if compatibility_type == "cross_grid":
+        attention_dim = model.get("attention_dim", 64)
+        attention_heads = model.get("attention_heads", 4)
+
+        for name, value in (
+            ("attention_dim", attention_dim),
+            ("attention_heads", attention_heads),
+        ):
+            if type(value) is not int or value <= 0:
+                raise ValueError(
+                    f"model.{name} must be a positive integer"
+                )
+
+        if attention_dim % attention_heads != 0:
+            raise ValueError(
+                "attention_dim must be divisible by attention_heads"
+            )
+    if compatibility_type == "relational_attention":
+        if model.get("encoder_type", "shared") != "joint":
+            raise ValueError(
+                "relational_attention requires encoder_type=joint"
+            )
+
+        if model.get("scoring_head", "dot_product") != "candidate_gru":
+            raise ValueError(
+                "relational_attention requires scoring_head=candidate_gru"
+            )
+
+        relational_dim = model.get("relational_dim", 64)
+        attention_dim = model.get("attention_dim", 64)
+        attention_heads = model.get("attention_heads", 4)
+
+        for name, value in (
+            ("relational_dim", relational_dim),
+            ("attention_dim", attention_dim),
+            ("attention_heads", attention_heads),
+        ):
+            if type(value) is not int or value <= 0:
+                raise ValueError(f"model.{name} must be a positive integer")
+
+        if attention_dim % attention_heads != 0:
+            raise ValueError(
+                "attention_dim must be divisible by attention_heads"
+            )
     for name in ("batch_size", "epochs"):
         value = training.get(name)
         if type(value) is not int or value <= 0:
@@ -199,6 +313,13 @@ def run_experiment(config: dict) -> Path:
         program_dim=options["program_dim"],
         num_gru_layers=options["gru_layers"],
         scoring_head=options.get("scoring_head", "dot_product"),
+        encoder_type=options.get("encoder_type", "shared"),
+        compatibility_type=options.get("compatibility_type", "none"),
+        evidence_mode=options.get("evidence_mode", "full"),
+        belief_mode=options.get("belief_mode", "persistent"),
+        relational_dim=options.get("relational_dim", 64),
+        attention_dim=options.get("attention_dim", 64),
+        attention_heads=options.get("attention_heads", 4),
     ).to(device)
     optimizer = torch.optim.Adam(model.parameters(), lr=train["learning_rate"])
 
